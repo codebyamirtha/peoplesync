@@ -2,8 +2,10 @@ import dotenv from 'dotenv';
 dotenv.config();
 
 const required = ['DB_HOST', 'DB_USER', 'DB_NAME', 'JWT_SECRET'];
-const missing = required.filter((k) => !process.env[k]);
-if (missing.length && process.env.NODE_ENV !== 'test') {
+export const missingConfig = required.filter((k) => !process.env[k]);
+const missing = missingConfig;
+// On Vercel the serverless entry (api/index.js) reports missing settings as a 503 instead of crashing
+if (missing.length && process.env.NODE_ENV !== 'test' && !process.env.VERCEL) {
   console.error(`[config] Missing required environment variables: ${missing.join(', ')}`);
   process.exit(1);
 }
