@@ -10,7 +10,7 @@
  */
 import mysql from 'mysql2/promise';
 import app from '../src/app.js';
-import { env } from '../src/config/env.js';
+import { env, missingConfig } from '../src/config/env.js';
 import { setupDatabase } from '../scripts/setupDb.js';
 
 const ssl = env.db.ssl ? { minVersion: 'TLSv1.2', rejectUnauthorized: true } : undefined;
@@ -49,17 +49,24 @@ async function bootstrap() {
   }
 }
 
+function sendUnavailable(res, message, extra = {}) {
+  res.statusCode = 503;
+  res.setHeader('Content-Type', 'application/json');
+  res.end(JSON.stringify({ success: false, status: 'degraded', database: 'unreachable', message, ...extra }));
+}
+
 export default async function handler(req, res) {
+  if (missingConfig.length) {
+    console.error(`[config] Missing required environment variables: ${missingConfig.join(', ')}`);
+    return sendUnavailable(res, 'The API is not configured yet. Add the missing environment variables in Vercel and redeploy.', { missing: missingConfig });
+  }
   try {
     ready ??= bootstrap();
     await ready;
   } catch (e) {
     ready = null; // retry on the next request
     console.error('[bootstrap] failed:', e.message);
-    res.statusCode = 503;
-    res.setHeader('Content-Type', 'application/json');
-    res.end(JSON.stringify({ success: false, status: 'degraded', database: 'unreachable', message: 'Database not reachable yet' }));
-    return;
+    return sendUnavailable(res, 'Database not reachable yet. Check DB_HOST, DB_USER and DB_PASSWORD.');
   }
   return app(req, res);
 }
