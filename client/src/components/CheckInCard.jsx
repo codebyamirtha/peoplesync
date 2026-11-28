@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import toast from 'react-hot-toast';
 import { LogIn, LogOut, Home, Clock, ShieldAlert, FilePenLine, MapPin, Crosshair, Briefcase, Loader2, Navigation } from 'lucide-react';
@@ -9,10 +9,23 @@ import OfficeMap from './OfficeMap.jsx';
 import { fmtDate, fmtTime, fmtHours } from '../utils/format.js';
 import { getLocation, distanceTo, fmtDistance, SIM_OPTIONS, getSimulation, setSimulation } from '../utils/location.js';
 
-function LiveClock() {
-  const [now, setNow] = useState(new Date());
-  useEffect(() => { const t = setInterval(() => setNow(new Date()), 1000); return () => clearInterval(t); }, []);
-  return <span className="tabular-nums">{now.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</span>;
+/**
+ * Ticking clock in company time. Check-ins are stamped with the server's clock
+ * (company timezone), so the clock follows `serverTime` ("HH:MM:SS"), not the
+ * device's own timezone or a device clock that is off.
+ */
+function LiveClock({ serverTime }) {
+  const offset = useMemo(() => {
+    if (!serverTime) return 0;
+    const [h, m, sec] = serverTime.split(':').map(Number);
+    const d = new Date();
+    let diff = (h * 3600 + m * 60 + sec) - (d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds());
+    if (diff > 43200) diff -= 86400; else if (diff < -43200) diff += 86400; // across midnight
+    return diff * 1000;
+  }, [serverTime]);
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => { const t = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(t); }, []);
+  return <span className="tabular-nums">{new Date(now + offset).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</span>;
 }
 
 /** Location status: inside / outside the office geofence. */
@@ -109,7 +122,7 @@ export default function CheckInCard({ onChange, showMap = true }) {
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <p className="text-[13px] font-medium text-slate-500">My attendance · {fmtDate(data.date, { weekday: true })}</p>
-          <p className="mt-1 text-2xl font-semibold tracking-tight text-slate-900"><LiveClock /></p>
+          <p className="mt-1 text-2xl font-semibold tracking-tight text-slate-900"><LiveClock serverTime={data?.server_time} /></p>
           <p className="mt-1 flex items-center gap-1.5 text-xs text-slate-500"><Clock className="h-3.5 w-3.5" />{shift.name} shift · {fmtTime(shift.start_time)} – {fmtTime(shift.end_time)} · {shift.late_grace_minutes} min grace</p>
         </div>
         {record && <StatusBadge status={record.status} />}
