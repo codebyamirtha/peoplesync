@@ -2,7 +2,9 @@ import { z } from 'zod';
 import { pool, query, queryOne, withTransaction } from '../config/db.js';
 import { ApiError } from '../utils/ApiError.js';
 import { visibleEmployeeIds, scopeClause } from '../middleware/auth.js';
-import { saveAttendance, writeAudit, getShift, logDuplicateAttempt, sweepMissingCheckouts } from '../services/attendSure.js';
+import { saveAttendance, writeAudit, getShift, logDuplicateAttempt, sweepMissingCheckouts, upsertException, refreshFlag } from '../services/attendSure.js';
+import { notify, approverUserIds } from '../services/notifications.js';
+import { haversineMeters } from '../shared/core.js';
 import { todayLocal, nowTimeLocal } from '../utils/dates.js';
 import { sendExport } from '../utils/exporter.js';
 
@@ -32,7 +34,12 @@ export const bulkSchema = z.object({
     remarks: z.string().trim().max(255).optional().nullable(),
   })).min(1, 'Select at least one employee').max(500),
 });
-export const checkInSchema = z.object({ mode: z.enum(['Office', 'WFH']).default('Office') });
+const coord = (min, max) => z.coerce.number().min(min).max(max);
+export const checkInSchema = z.object({
+  mode: z.enum(['Office', 'WFH', 'OnSite']).default('Office'),
+  location: z.object({ lat: coord(-90, 90), lng: coord(-180, 180), accuracy: z.coerce.number().nonnegative().nullable().optional() }).nullable().optional(),
+  onsite_note: z.string().trim().max(200).optional().nullable(),
+});
 export const historySchema = z.object({
   from: dateStr.optional(), to: dateStr.optional(),
   employee_id: optInt, department_id: optInt,
@@ -159,7 +166,50 @@ export async function myToday(req, res) {
   let shift;
   try { shift = await getShift(conn, req.user.employee_id); } finally { conn.release(); }
   const exceptions = await query(`SELECT type, severity, details, status FROM attendance_exceptions WHERE employee_id = ? AND exception_date = ?`, [req.user.employee_id, date]);
-  res.json({ success: true, data: { date, record, shift, exceptions, server_time: nowTimeLocal() } });
+  const office = await queryOne('SELECT o.* FROM office_locations o JOIN employees e ON e.office_location_id = o.id WHERE e.id = ?', [req.user.employee_id]);
+  res.json({ success: true, data: { date, office, record, shift, exceptions, server_time: nowTimeLocal() } });
+}
+
+const fmtDist = (m) => (m >= 1000 ? `${(m / 1000).toFixed(1)} km` : `${m} m`);
+const geoError = (status, message, code) => Object.assign(new ApiError(status, message), { code });
+
+/**
+ * Validate a self check-in location against the employee's office.
+ * mode: Office (must be inside the zone) | WFH (no zone needed) | OnSite (outside, sent for review)
+ * Returns the geo columns to store, the result shown to the employee, and an optional exception.
+ */
+async function geofenceCheck(employeeId, body) {
+  const office = await queryOne('SELECT o.* FROM office_locations o JOIN employees e ON e.office_location_id = o.id WHERE e.id = ?', [employeeId]);
+  const loc = body.location ? { lat: Number(body.location.lat), lng: Number(body.location.lng) } : null;
+  const mode = body.mode || 'Office';
+  if (!office || !office.is_active) {
+    const geo = loc ? { lat: loc.lat, lng: loc.lng, distance: null, status: mode === 'WFH' ? 'WFH' : null } : (mode === 'WFH' ? { status: 'WFH' } : undefined);
+    return { office, geo, result: { checked: false } };
+  }
+  const distance = loc ? haversineMeters(loc.lat, loc.lng, Number(office.latitude), Number(office.longitude)) : null;
+  const inside = distance != null && distance <= office.radius_m;
+  const result = { checked: true, office: office.name, distance_m: distance, radius_m: office.radius_m, inside };
+  if (mode === 'WFH') return { office, geo: { lat: loc?.lat ?? null, lng: loc?.lng ?? null, distance, status: 'WFH' }, result };
+  if (mode === 'OnSite') {
+    if (!loc) throw ApiError.badRequest('Location is required for an on-site check-in. Allow location access and try again.');
+    const note = String(body.onsite_note || '').trim();
+    if (note.length < 3) throw ApiError.badRequest('Please say where you are working (e.g. client name and site)');
+    return {
+      office, result, geo: { lat: loc.lat, lng: loc.lng, distance, status: 'Off-site' },
+      exception: { type: 'Off-site Check-in', severity: 'Low', details: `Checked in ${fmtDist(distance)} from ${office.name}: ${note.slice(0, 120)}`, reopen: true },
+    };
+  }
+  if (!loc) throw geoError(400, `Location access is needed to check in at ${office.name}. Allow location in your browser, or check in as Work from home.`, 'GEO_REQUIRED');
+  if (inside) return { office, geo: { lat: loc.lat, lng: loc.lng, distance, status: 'Inside' }, result };
+  if (office.outside_policy === 'flag') {
+    return {
+      office, result, geo: { lat: loc.lat, lng: loc.lng, distance, status: 'Outside' },
+      exception: { type: 'Outside Geofence', severity: 'Medium', details: `Office check-in from ${fmtDist(distance)} away (allowed ${office.radius_m} m)`, reopen: true },
+    };
+  }
+  throw geoError(403, office.outside_policy === 'block'
+    ? `You're ${fmtDist(distance)} from ${office.name}. Office check-in is only allowed within ${office.radius_m} m.`
+    : `You're ${fmtDist(distance)} from ${office.name}. Office check-in needs you within ${office.radius_m} m. Check in as Work from home, or request an on-site exception.`, 'GEO_OUTSIDE');
 }
 
 export async function checkIn(req, res) {
@@ -167,6 +217,7 @@ export async function checkIn(req, res) {
   if (!employeeId) throw ApiError.badRequest('Only employees can check in');
   const date = todayLocal();
   const now = nowTimeLocal();
+  const b = req.body;
   const result = await withTransaction(async (conn) => {
     const [[existing]] = await conn.query('SELECT * FROM attendance WHERE employee_id = ? AND attendance_date = ? FOR UPDATE', [employeeId, date]);
     if (existing?.status === 'Leave') throw ApiError.conflict('You are on approved leave today');
@@ -174,14 +225,35 @@ export async function checkIn(req, res) {
       await logDuplicateAttempt(conn, { employeeId, date, attendanceId: existing.id, details: `Repeated check-in attempt at ${now.slice(0, 5)}` });
       return { duplicate: true, existing };
     }
-    return saveAttendance(conn, {
-      employeeId, date, status: req.body.mode === 'WFH' ? 'Work From Home' : 'Present', checkIn: now,
-      source: 'Self', mode: 'upsert', action: 'CHECK_IN', userId: req.user.id, ip: req.ip,
+    const g = await geofenceCheck(employeeId, b);
+    const saved = await saveAttendance(conn, {
+      employeeId, date, status: b.mode === 'WFH' ? 'Work From Home' : 'Present', checkIn: now,
+      source: 'Self', mode: 'upsert', action: 'CHECK_IN', userId: req.user.id, ip: req.ip, geo: g.geo,
+      remarks: b.mode === 'OnSite' ? `On-site: ${String(b.onsite_note || '').trim().slice(0, 200)}` : null,
     });
+    if (g.exception) {
+      await upsertException(conn, saved.record, g.exception);
+      await refreshFlag(conn, employeeId, date);
+      if (b.mode === 'OnSite') {
+        await notify(await approverUserIds(employeeId, req.user.id, conn), {
+          title: 'Off-site check-in to review',
+          message: `${req.user.full_name} checked in from ${fmtDist(g.geo.distance)} away: ${String(b.onsite_note || '').slice(0, 80)}`,
+          link: '/attendsure?tab=exceptions',
+        }, conn);
+      }
+    }
+    return { ...saved, g };
   });
+  // The duplicate is logged in a committed transaction, then reported as an error
   if (result.duplicate) throw ApiError.conflict(`You already checked in today at ${result.existing.check_in.slice(0, 5)}. This attempt has been logged.`);
+  const { g } = result;
+  const place = g.geo?.status === 'Inside' ? ` at ${g.office.name}` : b.mode === 'WFH' ? ' (work from home)' : b.mode === 'OnSite' ? ' (on-site, sent for review)' : '';
   const late = result.record.status === 'Late';
-  res.status(201).json({ success: true, message: late ? `Checked in at ${now.slice(0, 5)} — marked Late against your ${result.shift.name} shift` : `Checked in at ${now.slice(0, 5)}`, data: result.record, exceptions: result.exceptions });
+  res.status(201).json({
+    success: true,
+    message: late ? `Checked in${place} at ${now.slice(0, 5)}. Marked Late against your ${result.shift.name} shift` : `Checked in${place} at ${now.slice(0, 5)}`,
+    data: result.record, exceptions: result.exceptions, geofence: g.result,
+  });
 }
 
 export async function checkOut(req, res) {
@@ -224,7 +296,8 @@ const HISTORY_SORT = { date: 'a.attendance_date', name: 'e.first_name', status: 
 const HISTORY_SELECT = `
   SELECT a.id, a.employee_id, e.employee_code, CONCAT(e.first_name,' ',e.last_name) AS full_name, e.profile_image_url,
          d.name AS department_name, dg.title AS designation_title, a.attendance_date, a.status, a.check_in, a.check_out,
-         a.work_minutes, ROUND(a.work_minutes / 60, 2) AS work_hours, a.source, a.remarks, a.is_flagged, s.name AS shift_name
+         a.work_minutes, ROUND(a.work_minutes / 60, 2) AS work_hours, a.source, a.remarks, a.is_flagged, s.name AS shift_name,
+         a.geo_status, a.check_in_distance_m, a.excused_incident_id
     FROM attendance a
     JOIN employees e ON e.id = a.employee_id
 LEFT JOIN departments d ON d.id = e.department_id

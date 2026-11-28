@@ -1,7 +1,8 @@
 import { z } from 'zod';
 import { query } from '../config/db.js';
 import { visibleEmployeeIds, scopeClause } from '../middleware/auth.js';
-import { todayLocal, addDays, startOfMonth } from '../utils/dates.js';
+import { todayLocal, addDays, startOfMonth, isoWeekday, eachDate } from '../utils/dates.js';
+import { buildForecast } from '../shared/core.js';
 import { sendExport } from '../utils/exporter.js';
 import { ApiError } from '../utils/ApiError.js';
 
@@ -120,3 +121,40 @@ export async function exportReport(req, res) {
 }
 
 export { addDays };
+
+/** ---------- Absence forecast: next working days, from 12 weeks of history ---------- */
+export const forecastSchema = z.object({ department_id: optInt, days: z.coerce.number().int().min(1).max(30).default(10) });
+
+export async function forecast(req, res) {
+  const q = req.validatedQuery;
+  const today = todayLocal();
+  const scope = scopeClause(await visibleEmployeeIds(req.user), 'e.id');
+  const empWhere = [scope.sql, "e.status <> 'Inactive'"];
+  const empParams = [...scope.params];
+  if (q.department_id) { empWhere.push('e.department_id = ?'); empParams.push(q.department_id); }
+  const emps = await query(
+    `SELECT e.id, COALESCE(d.name, 'Unassigned') AS dept FROM employees e LEFT JOIN departments d ON d.id = e.department_id WHERE ${empWhere.join(' AND ')}`,
+    empParams,
+  );
+  const deptOf = new Map(emps.map((e) => [e.id, e.dept]));
+  const ids = emps.map((e) => e.id);
+  const [records, leaves, holidayRows, [settings]] = await Promise.all([
+    ids.length ? query('SELECT attendance_date, employee_id, status FROM attendance WHERE employee_id IN (?) AND attendance_date >= ? AND attendance_date < ?', [ids, addDays(today, -84), today]) : [],
+    ids.length ? query(`SELECT employee_id, start_date, end_date FROM leave_requests WHERE status = 'Approved' AND employee_id IN (?) AND end_date > ?`, [ids, today]) : [],
+    query(`SELECT event_date, title FROM events WHERE event_type = 'Holiday'`),
+    query('SELECT working_days FROM company_settings WHERE id = 1'),
+  ]);
+  const headcount = {};
+  emps.forEach((e) => { headcount[e.dept] = (headcount[e.dept] || 0) + 1; });
+  const approvedLeave = {};
+  leaves.forEach((l) => eachDate(l.start_date, l.end_date).forEach((d) => { (approvedLeave[d] ||= []).push({ employee_id: l.employee_id, dept: deptOf.get(l.employee_id) }); }));
+  const data = buildForecast({
+    today,
+    records: records.map((r) => ({ date: r.attendance_date, employee_id: r.employee_id, status: r.status, dept: deptOf.get(r.employee_id) })),
+    headcount, totalHeadcount: emps.length, approvedLeave,
+    holidays: Object.fromEntries(holidayRows.map((h) => [h.event_date, h.title])),
+    workingDays: String(settings?.working_days || '1,2,3,4,5').split(',').map(Number),
+    isoWeekday, addDays, days: q.days,
+  });
+  res.json({ success: true, data });
+}

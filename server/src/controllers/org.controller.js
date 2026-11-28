@@ -1,7 +1,7 @@
 import { z } from 'zod';
-import { query, queryOne } from '../config/db.js';
+import { query, queryOne, withTransaction } from '../config/db.js';
 import { ApiError } from '../utils/ApiError.js';
-import { normTime, timeToMinutes } from '../utils/dates.js';
+import { normTime, timeToMinutes, todayLocal } from '../utils/dates.js';
 
 const optId = z.preprocess((v) => (v === '' || v == null ? null : Number(v)), z.number().int().positive().nullable());
 const timeStr = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/, 'Use time format HH:MM');
@@ -148,4 +148,61 @@ export async function deleteEvent(req, res) {
   const r = await query('DELETE FROM events WHERE id = ?', [req.params.id]);
   if (!r.affectedRows) throw ApiError.notFound('Event not found');
   res.json({ success: true, message: 'Event deleted' });
+}
+
+/** ---------- Office locations (geofence) ---------- */
+export const officeSchema = z.object({
+  name: z.string().trim().min(2, 'Office name is required').max(100),
+  address: z.string().trim().max(255).optional().nullable().or(z.literal('').transform(() => null)),
+  latitude: z.coerce.number({ message: 'Latitude must be between -90 and 90' }).min(-90, 'Latitude must be between -90 and 90').max(90, 'Latitude must be between -90 and 90'),
+  longitude: z.coerce.number({ message: 'Longitude must be between -180 and 180' }).min(-180, 'Longitude must be between -180 and 180').max(180, 'Longitude must be between -180 and 180'),
+  radius_m: z.coerce.number().min(50, 'Radius must be between 50 m and 2000 m').max(2000, 'Radius must be between 50 m and 2000 m'),
+  outside_policy: z.enum(['allow_wfh', 'block', 'flag'], { message: 'Choose what happens outside the zone' }),
+  is_active: z.boolean().optional().default(true),
+});
+
+const OFFICE_SELECT = `
+  SELECT o.*, COUNT(DISTINCT e.id) AS employee_count,
+         COUNT(DISTINCT CASE WHEN a.geo_status = 'Inside' THEN a.id END) AS inside_today,
+         COUNT(DISTINCT CASE WHEN a.geo_status IN ('Outside','Off-site') THEN a.id END) AS outside_today
+    FROM office_locations o
+LEFT JOIN employees e ON e.office_location_id = o.id
+LEFT JOIN attendance a ON a.employee_id = e.id AND a.attendance_date = ?`;
+const officeById = async (id) => queryOne(`${OFFICE_SELECT} WHERE o.id = ? GROUP BY o.id`, [todayLocal(), id]);
+const officeRow = (b) => [b.name, b.address ?? null, +b.latitude.toFixed(6), +b.longitude.toFixed(6), Math.round(b.radius_m), b.outside_policy, b.is_active === false ? 0 : 1];
+
+export async function listOffices(req, res) {
+  res.json({ success: true, data: await query(`${OFFICE_SELECT} GROUP BY o.id ORDER BY o.name`, [todayLocal()]) });
+}
+
+export async function createOffice(req, res) {
+  const dup = await queryOne('SELECT id FROM office_locations WHERE LOWER(name) = LOWER(?)', [req.body.name]);
+  if (dup) throw ApiError.conflict('An office with this name already exists');
+  const r = await query(
+    'INSERT INTO office_locations (name, address, latitude, longitude, radius_m, outside_policy, is_active) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    officeRow(req.body),
+  );
+  res.status(201).json({ success: true, message: 'Office created', data: await officeById(r.insertId) });
+}
+
+export async function updateOffice(req, res) {
+  const id = Number(req.params.id);
+  if (!(await queryOne('SELECT id FROM office_locations WHERE id = ?', [id]))) throw ApiError.notFound('Office not found');
+  const dup = await queryOne('SELECT id FROM office_locations WHERE LOWER(name) = LOWER(?) AND id <> ?', [req.body.name, id]);
+  if (dup) throw ApiError.conflict('An office with this name already exists');
+  await withTransaction(async (conn) => {
+    await conn.query('UPDATE office_locations SET name = ?, address = ?, latitude = ?, longitude = ?, radius_m = ?, outside_policy = ?, is_active = ? WHERE id = ?',
+      [...officeRow(req.body), id]);
+    await conn.query('UPDATE employees SET work_location = ? WHERE office_location_id = ?', [req.body.name, id]);
+  });
+  res.json({ success: true, message: 'Office saved. New check-ins use the updated zone.', data: await officeById(id) });
+}
+
+export async function deleteOffice(req, res) {
+  const id = Number(req.params.id);
+  if (!(await queryOne('SELECT id FROM office_locations WHERE id = ?', [id]))) throw ApiError.notFound('Office not found');
+  const [{ n }] = await query('SELECT COUNT(*) AS n FROM employees WHERE office_location_id = ?', [id]);
+  if (n) throw ApiError.conflict(`Cannot delete. ${n} employee(s) are assigned to this office. Reassign them first.`);
+  await query('DELETE FROM office_locations WHERE id = ?', [id]);
+  res.json({ success: true, message: 'Office deleted' });
 }

@@ -8,6 +8,7 @@ import * as c from '../controllers/employees.controller.js';
 const r = Router();
 r.use(authenticate);
 r.get('/options', h(c.employeeOptions));
+r.get('/org-chart', h(c.orgChart));
 r.get('/', can('employees.view_all', 'employees.view_team'), validate(c.listSchema, 'query'), h(c.listEmployees));
 r.get('/:id', h(c.getEmployee)); // scope enforced in controller (self / team / all)
 r.post('/', can('employees.manage'), validate(c.employeeSchema), h(c.createEmployee));

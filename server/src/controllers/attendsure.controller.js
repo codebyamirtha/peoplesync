@@ -5,9 +5,10 @@ import { z } from 'zod';
 import { pool, query, queryOne, withTransaction } from '../config/db.js';
 import { ApiError } from '../utils/ApiError.js';
 import { visibleEmployeeIds, scopeClause, canApproveFor, hasPerm } from '../middleware/auth.js';
-import { saveAttendance, sweepMissingCheckouts, EXCEPTION_TYPES } from '../services/attendSure.js';
+import { saveAttendance, sweepMissingCheckouts, detectIncidents, EXCEPTION_TYPES } from '../services/attendSure.js';
+import { verifyChain } from '../shared/core.js';
 import { notify, approverUserIds, userIdForEmployee } from '../services/notifications.js';
-import { todayLocal, addDays, normTime } from '../utils/dates.js';
+import { todayLocal, nowTimeLocal, addDays, normTime } from '../utils/dates.js';
 
 const dateStr = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use date format YYYY-MM-DD');
 const timeStr = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/, 'Use time format HH:MM');
@@ -66,9 +67,10 @@ async function reviewableIds(user) {
 /** ---------- Overview (HR dashboard + AttendSure page header) ---------- */
 export async function overview(req, res) {
   await sweepMissingCheckouts(pool).catch(() => 0);
+  await detectIncidents(pool).catch((e) => console.warn('[rain-mode] detection failed', e.message));
   const scope = scopeClause(await visibleEmployeeIds(req.user), 'x.employee_id');
   const from = addDays(todayLocal(), -29);
-  const [byType, bySeverity, [totals], trend, top, [corr]] = await Promise.all([
+  const [byType, bySeverity, [totals], trend, top, [corr], [incCount], [latestIncident]] = await Promise.all([
     query(`SELECT x.type, COUNT(*) AS count FROM attendance_exceptions x WHERE ${scope.sql} AND x.status = 'Open' GROUP BY x.type`, scope.params),
     query(`SELECT x.severity, COUNT(*) AS count FROM attendance_exceptions x WHERE ${scope.sql} AND x.status = 'Open' GROUP BY x.severity`, scope.params),
     query(`SELECT SUM(x.status = 'Open') AS open, SUM(x.status = 'Resolved') AS resolved, SUM(x.status = 'Dismissed') AS dismissed,
@@ -84,6 +86,8 @@ export async function overview(req, res) {
     query(`SELECT SUM(x.status = 'Pending') AS pending, SUM(x.status = 'Approved' AND x.reviewed_at >= ?) AS approved_30d,
                   SUM(x.status = 'Rejected' AND x.reviewed_at >= ?) AS rejected_30d
              FROM attendance_corrections x WHERE ${scope.sql}`, [from, from, ...scope.params]),
+    query(`SELECT COUNT(*) AS detected FROM delay_incidents WHERE status = 'Detected'`),
+    query(`SELECT * FROM delay_incidents WHERE status = 'Detected' ORDER BY incident_date DESC LIMIT 1`),
   ]);
   const typeMap = Object.fromEntries(EXCEPTION_TYPES.map((t) => [t, 0]));
   byType.forEach((r) => { typeMap[r.type] = r.count; });
@@ -98,6 +102,7 @@ export async function overview(req, res) {
       by_severity: sevMap,
       trend: trend.map((t) => ({ ...t, total: n(t.total), late: n(t.late), early: n(t.early), missing: n(t.missing), other: n(t.other) })),
       top_employees: top,
+      incidents: { detected: n(incCount.detected), latest: latestIncident ? parseCovered(latestIncident) : null },
       corrections: { pending: n(corr.pending), approved_30d: n(corr.approved_30d), rejected_30d: n(corr.rejected_30d) },
     },
   });
@@ -153,7 +158,9 @@ export async function actOnException(req, res) {
 
 export async function runScan(req, res) {
   const flagged = await sweepMissingCheckouts(pool, { force: true });
-  res.json({ success: true, message: flagged ? `AttendSure scan complete — ${flagged} missing check-out(s) flagged` : 'AttendSure scan complete — no new exceptions', data: { flagged } });
+  const incidents = await detectIncidents(pool, { lookbackDays: 14, force: true });
+  const parts = [flagged && `${flagged} missing check-out(s) flagged`, incidents && `${incidents} delay incident(s) detected`].filter(Boolean);
+  res.json({ success: true, message: parts.length ? `AttendSure scan complete: ${parts.join(', ')}` : 'AttendSure scan complete. No new exceptions.', data: { flagged, incidents } });
 }
 
 /** ---------- Correction requests ---------- */
@@ -285,12 +292,12 @@ export async function auditTrail(req, res) {
   if (q.to) { where.push('au.attendance_date <= ?'); params.push(q.to); }
   if (q.search) { where.push(`(CONCAT(e.first_name,' ',e.last_name) LIKE ? OR e.employee_code LIKE ?)`); params.push(`%${q.search}%`, `%${q.search}%`); }
   const whereSql = where.join(' AND ');
-  const [{ total }] = await query(`SELECT COUNT(*) AS total FROM attendance_audit au JOIN employees e ON e.id = au.employee_id WHERE ${whereSql}`, params);
+  const [{ total }] = await query(`SELECT COUNT(*) AS total FROM attendance_audit au LEFT JOIN employees e ON e.id = au.employee_id WHERE ${whereSql}`, params);
   const rows = await query(
-    `SELECT au.*, e.employee_code, CONCAT(e.first_name,' ',e.last_name) AS full_name, e.profile_image_url,
+    `SELECT au.*, COALESCE(e.employee_code, '—') AS employee_code, COALESCE(CONCAT(e.first_name,' ',e.last_name), 'Deleted employee') AS full_name, e.profile_image_url,
             COALESCE(CONCAT(ce.first_name,' ',ce.last_name), 'System') AS changed_by_name, r.display_name AS changed_by_role
        FROM attendance_audit au
-       JOIN employees e ON e.id = au.employee_id
+  LEFT JOIN employees e ON e.id = au.employee_id
   LEFT JOIN users u ON u.id = au.changed_by
   LEFT JOIN roles r ON r.id = u.role_id
   LEFT JOIN employees ce ON ce.id = u.employee_id
@@ -302,4 +309,118 @@ export async function auditTrail(req, res) {
     for (const k of ['old_values', 'new_values']) if (typeof r[k] === 'string') { try { r[k] = JSON.parse(r[k]); } catch { /* keep raw */ } }
   });
   res.json({ success: true, data: rows, pagination: { page: q.page, limit: q.limit, total, pages: Math.ceil(total / q.limit) || 1 } });
+}
+
+/** ---------- Tamper-evident audit: verify the whole SHA-256 chain ---------- */
+export async function verifyAudit(req, res) {
+  const entries = await query(
+    `SELECT id, attendance_id, employee_id, attendance_date, action, old_values, new_values, changed_by, correction_id, note, created_at, prev_hash, hash
+       FROM attendance_audit ORDER BY chain_seq`,
+  );
+  const result = verifyChain(entries);
+  let broken = null;
+  if (result.brokenAt) {
+    broken = await queryOne(
+      `SELECT au.*, COALESCE(e.employee_code, '—') AS employee_code, COALESCE(CONCAT(e.first_name,' ',e.last_name), 'Deleted employee') AS full_name, e.profile_image_url,
+              COALESCE(CONCAT(ce.first_name,' ',ce.last_name), 'System') AS changed_by_name, r.display_name AS changed_by_role
+         FROM attendance_audit au
+    LEFT JOIN employees e ON e.id = au.employee_id
+    LEFT JOIN users u ON u.id = au.changed_by
+    LEFT JOIN roles r ON r.id = u.role_id
+    LEFT JOIN employees ce ON ce.id = u.employee_id
+        WHERE au.id = ?`, [result.brokenAt]);
+    for (const k of ['old_values', 'new_values']) if (broken && typeof broken[k] === 'string') { try { broken[k] = JSON.parse(broken[k]); } catch { /* keep raw */ } }
+  }
+  res.json({
+    success: true,
+    data: {
+      ...result, verified_at: `${todayLocal()} ${nowTimeLocal()}`, fingerprint: result.valid ? result.lastHash : null,
+      first_id: entries[0]?.id || null, last_id: entries.at(-1)?.id || null, broken_entry: broken, simulation_active: false, demo: false,
+    },
+  });
+}
+
+/** ---------- Rain Mode: delay incidents ---------- */
+export const INCIDENT_REASONS = ['Heavy rain / waterlogging', 'Metro disruption', 'Traffic / road block', 'Strike / bandh', 'Other'];
+export const incidentListSchema = z.object({ status: blank(z.enum(['Detected', 'Excused', 'Dismissed'])) });
+export const excuseSchema = z.object({ reason: z.enum(INCIDENT_REASONS, { message: 'Choose a reason for the delay' }), note: z.string().trim().max(255).optional().nullable() });
+export const dismissSchema = z.object({ note: z.string().trim().max(255).optional().nullable() });
+
+function parseCovered(i) {
+  return { ...i, covered: typeof i.covered === 'string' ? JSON.parse(i.covered) : (i.covered || []) };
+}
+
+/** Attach names to the people an incident covers. */
+async function incidentViews(rows) {
+  const list = rows.map(parseCovered);
+  const ids = [...new Set(list.flatMap((i) => i.covered.map((c) => c.employee_id)))];
+  const people = ids.length ? await query(
+    `SELECT e.id, CONCAT(e.first_name,' ',e.last_name) AS full_name, e.employee_code, e.profile_image_url, d.name AS department_name
+       FROM employees e LEFT JOIN departments d ON d.id = e.department_id WHERE e.id IN (?)`, [ids]) : [];
+  const byId = new Map(people.map((p) => [p.id, p]));
+  return list.map((i) => ({
+    ...i,
+    covered: i.covered.map((c) => {
+      const p = byId.get(c.employee_id);
+      return { ...c, full_name: p?.full_name || 'Deleted employee', employee_code: p?.employee_code, profile_image_url: p?.profile_image_url, department_name: p?.department_name };
+    }).sort((a, b) => b.late_by - a.late_by),
+  }));
+}
+
+const INCIDENT_SELECT = `SELECT i.*, CONCAT(re.first_name,' ',re.last_name) AS reviewed_by_name
+  FROM delay_incidents i LEFT JOIN users ru ON ru.id = i.reviewed_by LEFT JOIN employees re ON re.id = ru.employee_id`;
+
+export async function listIncidents(req, res) {
+  await detectIncidents(pool).catch((e) => console.warn('[rain-mode] detection failed', e.message));
+  const q = req.validatedQuery;
+  const rows = await query(
+    `${INCIDENT_SELECT} ${q.status ? 'WHERE i.status = ?' : ''} ORDER BY i.status = 'Detected' DESC, i.incident_date DESC`,
+    q.status ? [q.status] : [],
+  );
+  res.json({ success: true, data: await incidentViews(rows) });
+}
+
+export async function excuseIncident(req, res) {
+  const b = req.body;
+  if (b.reason === 'Other' && (!b.note || b.note.length < 3)) throw ApiError.badRequest('Please describe the reason');
+  const label = b.reason === 'Other' ? b.note : b.reason;
+  const { inc, excused, outliers } = await withTransaction(async (conn) => {
+    const [[row]] = await conn.query('SELECT * FROM delay_incidents WHERE id = ? FOR UPDATE', [req.params.id]);
+    if (!row) throw ApiError.notFound('Incident not found');
+    if (row.status !== 'Detected') throw ApiError.conflict(`This incident is already ${row.status.toLowerCase()}`);
+    const covered = parseCovered(row).covered;
+    let count = 0;
+    for (const c of covered.filter((x) => !x.outlier)) {
+      const [[a]] = await conn.query('SELECT * FROM attendance WHERE id = ?', [c.attendance_id]);
+      if (!a) continue;
+      await saveAttendance(conn, {
+        employeeId: a.employee_id, date: a.attendance_date, status: a.status === 'Late' ? 'Present' : a.status, checkIn: a.check_in, checkOut: a.check_out,
+        remarks: `Late excused: ${label} (incident #${row.id})`.slice(0, 255), source: a.source, mode: 'update', action: 'UPDATE', userId: req.user.id, ip: req.ip,
+        note: `Delay incident #${row.id}: ${label}`.slice(0, 255), excusedIncidentId: row.id,
+      });
+      count += 1;
+      await notify([await userIdForEmployee(a.employee_id, conn)], {
+        title: 'Late arrival excused', message: `Your late arrival on ${a.attendance_date} was excused: ${label}`.slice(0, 255), link: '/attendance/history',
+      }, conn);
+    }
+    await conn.query(`UPDATE delay_incidents SET status = 'Excused', reason = ?, note = ?, reviewed_by = ?, reviewed_at = NOW() WHERE id = ?`,
+      [b.reason, b.note || null, req.user.id, row.id]);
+    return { inc: row, excused: count, outliers: covered.filter((x) => x.outlier).length };
+  });
+  const [view] = await incidentViews(await query(`${INCIDENT_SELECT} WHERE i.id = ?`, [inc.id]));
+  res.json({
+    success: true,
+    message: `${excused} late arrival${excused === 1 ? '' : 's'} excused as one incident (${label})${outliers ? `. ${outliers} still flagged for being far later than the group` : ''}.`,
+    data: view,
+  });
+}
+
+export async function dismissIncident(req, res) {
+  const row = await queryOne('SELECT * FROM delay_incidents WHERE id = ?', [req.params.id]);
+  if (!row) throw ApiError.notFound('Incident not found');
+  if (row.status !== 'Detected') throw ApiError.conflict(`This incident is already ${row.status.toLowerCase()}`);
+  await query(`UPDATE delay_incidents SET status = 'Dismissed', note = ?, reviewed_by = ?, reviewed_at = NOW() WHERE id = ? AND status = 'Detected'`,
+    [req.body.note || 'Reviewed individually', req.user.id, row.id]);
+  const [view] = await incidentViews(await query(`${INCIDENT_SELECT} WHERE i.id = ?`, [row.id]));
+  res.json({ success: true, message: 'Incident dismissed. Late arrivals stay flagged for individual review.', data: view });
 }

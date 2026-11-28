@@ -19,7 +19,7 @@ A full-stack HRMS for HR administrators, managers and employees: employee record
 7. [Local setup](#local-setup)
 8. [Environment variables](#environment-variables)
 9. [Testing](#testing)
-10. [Deployment (TiDB Cloud + Render + Vercel)](#deployment)
+10. [Deployment (TiDB Cloud + Vercel)](#deployment)
 11. [API reference](#api-reference)
 12. [Demo accounts](#demo-accounts)
 
@@ -86,13 +86,13 @@ These six features run in demo mode (Go Live, see `START-HERE.md`). The logic li
 │  Tailwind CSS        │                               │  REST API              │         │  TiDB Cloud      │
 │  Recharts, Axios     │ ◀──────────────────────────── │  zod · bcrypt · JWT    │         └──────────────────┘
 │  (Vercel)            │                               │  helmet · rate-limit   │ ──────▶ Cloudinary (photos)
-└──────────────────────┘                               │  (Render)              │
+└──────────────────────┘                               │  (Vercel serverless)   │
                                                        └────────────────────────┘
 ```
 
 - **Frontend:** React 18, Vite 5, Tailwind CSS 3, React Router 6, Recharts, Axios, lucide-react icons, react-hot-toast
 - **Backend:** Node.js 18+, Express 4, mysql2 (pooled, parameterised), zod validation, bcryptjs, jsonwebtoken, helmet, CORS allow-list, express-rate-limit, compression, multer + Cloudinary, ExcelJS
-- **Database:** MySQL 8 (TiDB Cloud compatible). 17 tables with primary and foreign keys, unique constraints and indexes
+- **Database:** MySQL 8 (TiDB Cloud compatible). 20 tables with primary and foreign keys, unique constraints and indexes
 - **Tests:** 40 API integration tests (node:test + supertest)
 
 ---
@@ -237,7 +237,7 @@ To load only the schema without demo data: `mysql -u root -p peoplesync < databa
 
 | Variable | Example | Notes |
 |---|---|---|
-| `PORT` | `5000` | Render sets this automatically |
+| `PORT` | `5000` | Ignored on Vercel; Render sets it automatically |
 | `NODE_ENV` | `production` | |
 | `CLIENT_URL` | `https://peoplesync.vercel.app` | Comma-separated allow-list; wildcards allowed (`https://peoplesync-*.vercel.app`) |
 | `APP_TIMEZONE` | `Asia/Kolkata` | Defines "today" for attendance |
@@ -253,7 +253,7 @@ To load only the schema without demo data: `mysql -u root -p peoplesync < databa
 
 | Variable | Example |
 |---|---|
-| `VITE_API_URL` | `https://peoplesync-api.onrender.com` (leave empty locally) |
+| `VITE_API_URL` | `https://peoplesync-api.vercel.app` (leave empty locally) |
 
 ---
 
@@ -288,19 +288,24 @@ npm test        # ⚠ re-seeds the configured database. Use a local/dev DB.
    npm run db:setup
    ```
 
-### 2. API: Render
-1. Push the project to GitHub.
-2. Render → **New → Blueprint** → pick the repo (uses `render.yaml`), or **New → Web Service** with root directory `server`, build `npm ci --omit=dev`, start `npm start`.
-3. Set environment variables: `DB_HOST`, `DB_USER`, `DB_PASSWORD`, `DB_NAME=peoplesync`, `DB_PORT=4000`, `DB_SSL=true`, `JWT_SECRET`, `NODE_ENV=production`, the Cloudinary keys, and `CLIENT_URL` (fill in after step 3).
-4. Deploy, then open `https://<service>.onrender.com/api/health`. It should show `"database":"connected"`.
+### 2. API: Vercel (or Render)
+**Vercel (serverless):**
+1. Vercel → **Add New Project** → import the repo → **Root Directory: `server`**. `server/vercel.json` routes every request to `server/api/index.js`.
+2. Environment variables: `DB_HOST`, `DB_USER`, `DB_PASSWORD`, `DB_NAME=peoplesync`, `DB_PORT=4000`, `DB_SSL=true`, `JWT_SECRET`, `NODE_ENV=production`, the Cloudinary keys, and `CLIENT_URL` (fill in after step 3).
+3. Deploy, then open `https://<project>.vercel.app/api/health`. On an empty database the first request creates the tables and demo data (about 30 seconds); it never touches a database that already has tables. Set `AUTO_SETUP=false` to turn this off.
+4. If the database was created by an older version, the API answers `503` with `"database":"outdated-schema"`. Run `npm run db:setup` (erases data), or set `ALLOW_SCHEMA_RESET=true` for one deploy, open `/api/health`, then remove the variable.
 
-> Render's free tier sleeps after 15 minutes idle, so the first request can take about 50 seconds. Its disk is wiped on every deploy, which is why profile photos go to **Cloudinary** (free account at <https://cloudinary.com> → Dashboard → API keys).
+Live updates use polling (`GET /api/live/events` every 15 seconds), so they work on serverless hosts. The missing check-out sweep and Rain Mode detection run whenever AttendSure or attendance history is opened, so no background timer is needed.
+
+**Render (always-on server):** Render → **New → Blueprint** → pick the repo (uses `render.yaml`), or **New → Web Service** with root directory `server`, build `npm ci --omit=dev`, start `npm start`. Set the same environment variables. Render's free tier sleeps after 15 minutes idle, so the first request can take about 50 seconds.
+
+Either way the disk is temporary, which is why profile photos go to **Cloudinary** (free account at <https://cloudinary.com> → Dashboard → API keys).
 
 ### 3. Frontend: Vercel
 1. Vercel → **Add New Project** → import the repo → **Root Directory: `client`** (framework auto-detected as Vite).
-2. Environment variable: `VITE_API_URL = https://<service>.onrender.com`
+2. Environment variable: `VITE_API_URL = https://<api-project>.vercel.app`
 3. Deploy. `vercel.json` rewrites all routes to `index.html` so deep links work.
-4. Copy the Vercel URL back into Render's `CLIENT_URL` (e.g. `https://peoplesync.vercel.app,https://peoplesync-*.vercel.app`) and redeploy the API.
+4. Copy the web app's URL into the API's `CLIENT_URL` (e.g. `https://peoplesync.vercel.app,https://peoplesync-*.vercel.app`) and redeploy the API.
 
 Your public URL is the Vercel domain. Sign in with the demo accounts below.
 

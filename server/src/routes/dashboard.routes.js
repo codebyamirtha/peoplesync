@@ -12,6 +12,7 @@ export const dashboardRoutes = Router()
 
 export const reportRoutes = Router()
   .get('/', authenticate, can('reports.view'), validate(rep.reportSchema, 'query'), h(rep.report))
-  .get('/export', authenticate, can('reports.view'), validate(rep.reportSchema, 'query'), h(rep.exportReport));
+  .get('/export', authenticate, can('reports.view'), validate(rep.reportSchema, 'query'), h(rep.exportReport))
+  .get('/forecast', authenticate, can('reports.view'), validate(rep.forecastSchema, 'query'), h(rep.forecast));
 
 export const searchRoutes = Router().get('/', authenticate, h(globalSearch));

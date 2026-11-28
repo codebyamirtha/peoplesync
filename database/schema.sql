@@ -6,6 +6,8 @@
 -- =====================================================================
 
 SET FOREIGN_KEY_CHECKS = 0;
+DROP TABLE IF EXISTS audit_chain_head;
+DROP TABLE IF EXISTS delay_incidents;
 DROP TABLE IF EXISTS attendance_audit;
 DROP TABLE IF EXISTS attendance_corrections;
 DROP TABLE IF EXISTS attendance_exceptions;
@@ -17,6 +19,7 @@ DROP TABLE IF EXISTS leave_types;
 DROP TABLE IF EXISTS attendance;
 DROP TABLE IF EXISTS users;
 DROP TABLE IF EXISTS employees;
+DROP TABLE IF EXISTS office_locations;
 DROP TABLE IF EXISTS designations;
 DROP TABLE IF EXISTS departments;
 DROP TABLE IF EXISTS role_permissions;
@@ -104,6 +107,25 @@ CREATE TABLE shifts (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ---------------------------------------------------------------------
+-- Office locations: geofence for self check-in, and the unit Rain Mode
+-- uses to spot mass delays. outside_policy: allow_wfh | block | flag
+-- ---------------------------------------------------------------------
+CREATE TABLE office_locations (
+  id              INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  name            VARCHAR(100) NOT NULL,
+  address         VARCHAR(255) NULL,
+  latitude        DECIMAL(9,6) NOT NULL,
+  longitude       DECIMAL(9,6) NOT NULL,
+  radius_m        SMALLINT UNSIGNED NOT NULL DEFAULT 200,
+  outside_policy  ENUM('allow_wfh','block','flag') NOT NULL DEFAULT 'allow_wfh',
+  is_active       TINYINT(1) NOT NULL DEFAULT 1,
+  created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_office_name (name)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ---------------------------------------------------------------------
 -- Employees
 -- ---------------------------------------------------------------------
 CREATE TABLE employees (
@@ -119,6 +141,7 @@ CREATE TABLE employees (
   designation_id        INT UNSIGNED NULL,
   reporting_manager_id  INT UNSIGNED NULL,
   shift_id              INT UNSIGNED NULL,
+  office_location_id    INT UNSIGNED NULL,
   joining_date          DATE NOT NULL,
   employment_type       ENUM('Full-time','Part-time','Contract','Intern') NOT NULL DEFAULT 'Full-time',
   status                ENUM('Active','Probation','On Notice','Inactive') NOT NULL DEFAULT 'Active',
@@ -136,6 +159,8 @@ CREATE TABLE employees (
   KEY idx_employees_manager (reporting_manager_id),
   KEY idx_employees_status (status),
   KEY idx_employees_shift (shift_id),
+  KEY idx_employees_office (office_location_id),
+  CONSTRAINT fk_emp_office  FOREIGN KEY (office_location_id)   REFERENCES office_locations(id) ON DELETE SET NULL,
   CONSTRAINT fk_emp_shift   FOREIGN KEY (shift_id)             REFERENCES shifts(id)       ON DELETE SET NULL,
   CONSTRAINT fk_emp_dept    FOREIGN KEY (department_id)        REFERENCES departments(id)  ON DELETE SET NULL,
   CONSTRAINT fk_emp_desig   FOREIGN KEY (designation_id)       REFERENCES designations(id) ON DELETE SET NULL,
@@ -182,6 +207,11 @@ CREATE TABLE attendance (
   source           ENUM('Self','HR') NOT NULL DEFAULT 'HR',
   remarks          VARCHAR(255) NULL,
   marked_by        INT UNSIGNED NULL,
+  check_in_lat         DECIMAL(9,6) NULL,                -- geofence: where the self check-in happened
+  check_in_lng         DECIMAL(9,6) NULL,
+  check_in_distance_m  INT UNSIGNED NULL,
+  geo_status           ENUM('Inside','Outside','Off-site','WFH') NULL,
+  excused_incident_id  INT UNSIGNED NULL,                -- Rain Mode: late arrival excused by this incident
   created_at       DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at       DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (id),
@@ -202,7 +232,7 @@ CREATE TABLE attendance_exceptions (
   attendance_id    INT UNSIGNED NULL,
   employee_id      INT UNSIGNED NOT NULL,
   exception_date   DATE NOT NULL,
-  type             ENUM('Late Arrival','Early Departure','Missing Check-out','Duplicate Attempt','Short Hours') NOT NULL,
+  type             ENUM('Late Arrival','Early Departure','Missing Check-out','Duplicate Attempt','Short Hours','Off-site Check-in','Outside Geofence') NOT NULL,
   severity         ENUM('Low','Medium','High') NOT NULL DEFAULT 'Medium',
   details          VARCHAR(255) NOT NULL,
   occurrences      SMALLINT UNSIGNED NOT NULL DEFAULT 1,
@@ -253,9 +283,11 @@ CREATE TABLE attendance_corrections (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ---------------------------------------------------------------------
--- AttendSure: immutable audit trail — every create / update / delete /
+-- AttendSure: tamper-evident audit trail — every create / update / delete /
 -- approved correction on an attendance record, with before & after values.
--- No FK on attendance_id so history survives record deletion.
+-- Each entry stores the SHA-256 of the previous entry (prev_hash) and of
+-- itself (hash), in chain_seq order, so any later edit or deletion is
+-- detectable. No foreign keys: a cascade or SET NULL would rewrite history.
 -- ---------------------------------------------------------------------
 CREATE TABLE attendance_audit (
   id               INT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -270,13 +302,53 @@ CREATE TABLE attendance_audit (
   note             VARCHAR(255) NULL,
   ip_address       VARCHAR(45) NULL,
   created_at       DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  chain_seq        BIGINT UNSIGNED NOT NULL,
+  prev_hash        CHAR(64) NOT NULL,
+  hash             CHAR(64) NOT NULL,
   PRIMARY KEY (id),
+  UNIQUE KEY uq_audit_chain_seq (chain_seq),
   KEY idx_audit_attendance (attendance_id),
   KEY idx_audit_employee_date (employee_id, attendance_date),
-  KEY idx_audit_created (created_at),
-  CONSTRAINT fk_audit_employee   FOREIGN KEY (employee_id)   REFERENCES employees(id) ON DELETE CASCADE,
-  CONSTRAINT fk_audit_user       FOREIGN KEY (changed_by)    REFERENCES users(id) ON DELETE SET NULL,
-  CONSTRAINT fk_audit_correction FOREIGN KEY (correction_id) REFERENCES attendance_corrections(id) ON DELETE SET NULL
+  KEY idx_audit_created (created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Head of the audit hash chain (single row). Writers lock it with
+-- SELECT ... FOR UPDATE, so entries are chained one at a time.
+CREATE TABLE audit_chain_head (
+  id    TINYINT UNSIGNED NOT NULL,
+  seq   BIGINT UNSIGNED NOT NULL DEFAULT 0,
+  hash  CHAR(64) NOT NULL,
+  PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ---------------------------------------------------------------------
+-- Rain Mode: a mass late arrival at one office on one day (rain, metro
+-- outage...). HR can excuse the whole group at once; `covered` lists the
+-- late check-ins as JSON [{employee_id, attendance_id, check_in, late_by, outlier}].
+-- ---------------------------------------------------------------------
+CREATE TABLE delay_incidents (
+  id              INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  incident_date   DATE NOT NULL,
+  location_id     INT UNSIGNED NULL,
+  location_name   VARCHAR(100) NOT NULL,
+  late_count      SMALLINT UNSIGNED NOT NULL,
+  total_count     SMALLINT UNSIGNED NOT NULL,
+  late_share      DECIMAL(5,1) NOT NULL,
+  baseline_share  DECIMAL(5,1) NOT NULL,
+  window_start    TIME NULL,
+  window_end      TIME NULL,
+  covered         JSON NOT NULL,
+  status          ENUM('Detected','Excused','Dismissed') NOT NULL DEFAULT 'Detected',
+  reason          VARCHAR(60) NULL,
+  note            VARCHAR(255) NULL,
+  reviewed_by     INT UNSIGNED NULL,
+  reviewed_at     DATETIME NULL,
+  created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_incident_location_date (location_id, incident_date),
+  KEY idx_incident_status (status),
+  CONSTRAINT fk_incident_location FOREIGN KEY (location_id) REFERENCES office_locations(id) ON DELETE SET NULL,
+  CONSTRAINT fk_incident_reviewer FOREIGN KEY (reviewed_by) REFERENCES users(id) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ---------------------------------------------------------------------

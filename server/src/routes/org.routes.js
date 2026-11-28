@@ -18,3 +18,4 @@ export const departmentRoutes = crud('departments', c.listDepartments, c.departm
 export const designationRoutes = crud('designations', c.listDesignations, c.designationSchema, c.createDesignation, c.updateDesignation, c.deleteDesignation);
 export const shiftRoutes = crud('shifts', c.listShifts, c.shiftSchema, c.createShift, c.updateShift, c.deleteShift);
 export const eventRoutes = crud('events', c.listEvents, c.eventSchema, c.createEvent, c.updateEvent, c.deleteEvent);
+export const officeRoutes = crud('offices', c.listOffices, c.officeSchema, c.createOffice, c.updateOffice, c.deleteOffice);

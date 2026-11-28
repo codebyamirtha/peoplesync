@@ -7,6 +7,10 @@
  * creates the schema and demo data. It never runs against a database that
  * already has a `users` table, so existing data is never reset.
  * Set AUTO_SETUP=false to turn this off.
+ *
+ * Schema check: a database created by an older version (no `audit_chain_head`
+ * table) is rebuilt only when ALLOW_SCHEMA_RESET=true. That ERASES all data,
+ * so set it for one deploy, then remove it. Otherwise the API reports 503.
  */
 import mysql from 'mysql2/promise';
 import app from '../src/app.js';
@@ -16,13 +20,18 @@ import { setupDatabase } from '../scripts/setupDb.js';
 const ssl = env.db.ssl ? { minVersion: 'TLSv1.2', rejectUnauthorized: true } : undefined;
 let ready = null;
 
-async function hasTables(conn) {
+const CURRENT_SCHEMA_TABLE = 'audit_chain_head'; // newest table in database/schema.sql
+
+async function hasTable(conn, name) {
   const [rows] = await conn.query(
     'SELECT COUNT(*) AS n FROM information_schema.tables WHERE table_schema = ? AND table_name = ?',
-    [env.db.database, 'users'],
+    [env.db.database, name],
   );
   return rows[0].n > 0;
 }
+const hasTables = (conn) => hasTable(conn, 'users');
+
+class OutdatedSchemaError extends Error {}
 
 async function bootstrap() {
   if (String(process.env.AUTO_SETUP || 'true') === 'false') return;
@@ -30,7 +39,15 @@ async function bootstrap() {
     host: env.db.host, port: env.db.port, user: env.db.user, password: env.db.password, ssl,
   });
   try {
-    if (await hasTables(conn)) return;
+    if (await hasTables(conn)) {
+      if (await hasTable(conn, CURRENT_SCHEMA_TABLE)) return;
+      if (String(process.env.ALLOW_SCHEMA_RESET) !== 'true') {
+        throw new OutdatedSchemaError('The database was created by an older version of PeopleSync. Run `npm run db:setup` (erases data), or set ALLOW_SCHEMA_RESET=true for one deploy.');
+      }
+      console.warn('[bootstrap] outdated schema and ALLOW_SCHEMA_RESET=true: rebuilding the database');
+      await setupDatabase();
+      return;
+    }
     // Serialise concurrent cold starts so only one instance seeds the database
     let locked = false;
     try {
@@ -66,6 +83,7 @@ export default async function handler(req, res) {
   } catch (e) {
     ready = null; // retry on the next request
     console.error('[bootstrap] failed:', e.message);
+    if (e instanceof OutdatedSchemaError) return sendUnavailable(res, e.message, { database: 'outdated-schema' });
     return sendUnavailable(res, 'Database not reachable yet. Check DB_HOST, DB_USER and DB_PASSWORD.');
   }
   return app(req, res);

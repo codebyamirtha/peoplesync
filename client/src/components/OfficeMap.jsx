@@ -25,7 +25,13 @@ export default function OfficeMap({ office, you, onPick, height = 260, className
     tiles.on('tileerror', () => { errors += 1; if (errors > 3) setOffline(true); });
     tiles.on('tileload', () => setOffline(false));
     layers.current = L.layerGroup().addTo(map.current);
-    return () => { map.current?.remove(); map.current = null; };
+    return () => {
+      // Stop any zoom/pan in flight first: removing a map mid-animation throws (_leaflet_pos)
+      map.current?.stop();
+      map.current?.off();
+      map.current?.remove();
+      map.current = null;
+    };
   }, []);
 
   useEffect(() => {
@@ -50,7 +56,7 @@ export default function OfficeMap({ office, you, onPick, height = 260, className
       L.polyline([center, p], { color: '#f59e0b', weight: 2, dashArray: '5 6' }).addTo(g);
       bounds.extend(p);
     }
-    map.current.fitBounds(bounds.pad(0.35), { maxZoom: 17 });
+    map.current.fitBounds(bounds.pad(0.35), { maxZoom: 17, animate: false });
   }, [office?.latitude, office?.longitude, office?.radius_m, office?.name, you?.lat, you?.lng]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
