@@ -1,7 +1,7 @@
 {
   "name": "peoplesync-server",
   "version": "1.0.0",
-  "description": "PeopleSync HRMS \u2014 REST API (Node.js + Express + MySQL)",
+  "description": "PeopleSync HRMS — REST API (Node.js + Express + MySQL)",
   "main": "src/index.js",
   "type": "module",
   "engines": {
@@ -14,6 +14,7 @@
     "test": "node --test --test-concurrency=1 tests/*.test.js"
   },
   "dependencies": {
+    "@vercel/blob": "^2.9.0",
     "bcryptjs": "^3.0.3",
     "cloudinary": "^2.11.0",
     "compression": "^1.8.2",

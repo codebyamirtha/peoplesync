@@ -7,6 +7,7 @@ import compression from 'compression';
 import rateLimit from 'express-rate-limit';
 import { env, isProd } from './config/env.js';
 import { pool } from './config/db.js';
+import { photoStorage } from './config/cloudinary.js';
 import { notFound, errorHandler } from './middleware/errorHandler.js';
 import authRoutes from './routes/auth.routes.js';
 import employeeRoutes from './routes/employees.routes.js';
@@ -43,7 +44,7 @@ app.use('/uploads', express.static(path.resolve('uploads'), { maxAge: '7d' }));
 app.get('/api/health', async (req, res) => {
   try {
     await pool.query('SELECT 1');
-    res.json({ success: true, status: 'ok', database: 'connected', time: new Date().toISOString() });
+    res.json({ success: true, status: 'ok', database: 'connected', photos: photoStorage, time: new Date().toISOString() });
   } catch (e) {
     res.status(503).json({ success: false, status: 'degraded', database: 'unreachable' });
   }
