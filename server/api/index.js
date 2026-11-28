@@ -38,26 +38,29 @@ async function bootstrap() {
   const conn = await mysql.createConnection({
     host: env.db.host, port: env.db.port, user: env.db.user, password: env.db.password, ssl,
   });
+  const isCurrent = async () => (await hasTables(conn)) && hasTable(conn, CURRENT_SCHEMA_TABLE);
   try {
-    if (await hasTables(conn)) {
-      if (await hasTable(conn, CURRENT_SCHEMA_TABLE)) return;
-      if (String(process.env.ALLOW_SCHEMA_RESET) !== 'true') {
-        throw new OutdatedSchemaError('The database was created by an older version of PeopleSync. Run `npm run db:setup` (erases data), or set ALLOW_SCHEMA_RESET=true for one deploy.');
-      }
-      console.warn('[bootstrap] outdated schema and ALLOW_SCHEMA_RESET=true: rebuilding the database');
-      await setupDatabase();
-      return;
-    }
-    // Serialise concurrent cold starts so only one instance seeds the database
+    if (await isCurrent()) return; // the usual case: nothing to do, no lock needed
+    // Serialise concurrent cold starts so only one instance ever builds the database
     let locked = false;
+    let lockSupported = true;
     try {
       const [[row]] = await conn.query("SELECT GET_LOCK('peoplesync_setup', 120) AS got");
       locked = row.got === 1;
-    } catch { /* GET_LOCK unsupported: continue without it */ }
+    } catch { lockSupported = false; /* GET_LOCK unsupported: continue without it */ }
+    if (lockSupported && !locked) throw new Error('Database setup is still running in another instance');
     try {
-      if (await hasTables(conn)) return;
-      console.log('[bootstrap] empty database: creating schema and demo data');
-      await setupDatabase();
+      // Re-check under the lock: another instance may have just finished
+      if (!(await hasTables(conn))) {
+        console.log('[bootstrap] empty database: creating schema and demo data');
+        await setupDatabase();
+      } else if (!(await hasTable(conn, CURRENT_SCHEMA_TABLE))) {
+        if (String(process.env.ALLOW_SCHEMA_RESET) !== 'true') {
+          throw new OutdatedSchemaError('The database was created by an older version of PeopleSync. Run `npm run db:setup` (erases data), or set ALLOW_SCHEMA_RESET=true for one deploy.');
+        }
+        console.warn('[bootstrap] outdated schema and ALLOW_SCHEMA_RESET=true: rebuilding the database');
+        await setupDatabase();
+      }
     } finally {
       if (locked) await conn.query("SELECT RELEASE_LOCK('peoplesync_setup')").catch(() => {});
     }
