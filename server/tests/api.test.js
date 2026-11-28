@@ -174,9 +174,19 @@ describe('Self check-in / check-out', () => {
   test('employee checks in with server time; repeat attempt is logged', async () => {
     const t = await api().get('/api/attendance/me/today').set(auth('employee'));
     assert.equal(t.body.data.record, null);
-    const r = await api().post('/api/attendance/check-in').set(auth('employee')).send({ mode: 'Office' });
+    assert.equal(t.body.data.office.name, 'Bengaluru HQ');
+    // Office check-in needs a location inside the office zone
+    const noLoc = await api().post('/api/attendance/check-in').set(auth('employee')).send({ mode: 'Office' });
+    assert.equal(noLoc.status, 400);
+    assert.equal(noLoc.body.code, 'GEO_REQUIRED');
+    const far = await api().post('/api/attendance/check-in').set(auth('employee')).send({ mode: 'Office', location: { lat: 12.9716, lng: 77.5946 } });
+    assert.equal(far.status, 403);
+    assert.equal(far.body.code, 'GEO_OUTSIDE');
+    const r = await api().post('/api/attendance/check-in').set(auth('employee')).send({ mode: 'Office', location: { lat: 12.9353, lng: 77.6971, accuracy: 12 } });
     assert.equal(r.status, 201, JSON.stringify(r.body));
     assert.equal(r.body.data.source, 'Self');
+    assert.equal(r.body.data.geo_status, 'Inside');
+    assert.ok(r.body.geofence.inside);
     const again = await api().post('/api/attendance/check-in').set(auth('employee')).send({});
     assert.equal(again.status, 409);
     assert.match(again.body.message, /logged/);
@@ -252,7 +262,7 @@ describe('AttendSure correction workflow', () => {
     const r = await api().get('/api/attendsure/overview').set(auth('admin'));
     assert.equal(r.status, 200);
     assert.ok(r.body.data.totals.open > 0);
-    assert.equal(r.body.data.by_type.length, 5);
+    assert.equal(r.body.data.by_type.length, 7);
     assert.ok(r.body.data.corrections.pending >= 1);
     assert.equal((await api().get('/api/attendsure/overview').set(auth('employee'))).status, 403);
     assert.equal((await api().get('/api/attendsure/audit').set(auth('employee'))).status, 403);
@@ -344,5 +354,78 @@ describe('Settings & administration', () => {
     assert.equal(r.body.data.employees.length, 0); // Divya is not in Rahul's team
     const a = await api().get('/api/search?q=div').set(auth('admin'));
     assert.ok(a.body.data.employees.length >= 1);
+  });
+});
+
+describe('Offices, org chart, Rain Mode, audit integrity & forecast', () => {
+  test('offices: list, validate, create, update, protect in-use', async () => {
+    const l = await api().get('/api/offices').set(auth('employee'));
+    assert.equal(l.status, 200);
+    assert.ok(l.body.data.find((o) => o.name === 'Bengaluru HQ').employee_count > 0);
+    const body = { name: 'Pune Office', address: 'Hinjewadi', latitude: 18.5912, longitude: 73.7389, radius_m: 250, outside_policy: 'flag' };
+    assert.equal((await api().post('/api/offices').set(auth('admin')).send({ ...body, radius_m: 10 })).status, 400);
+    assert.equal((await api().post('/api/offices').set(auth('manager')).send(body)).status, 403);
+    const c = await api().post('/api/offices').set(auth('admin')).send(body);
+    assert.equal(c.status, 201, JSON.stringify(c.body));
+    assert.equal((await api().post('/api/offices').set(auth('admin')).send(body)).status, 409);
+    const u = await api().put(`/api/offices/${c.body.data.id}`).set(auth('admin')).send({ ...body, radius_m: 300 });
+    assert.equal(u.body.data.radius_m, 300);
+    assert.equal((await api().delete('/api/offices/1').set(auth('admin'))).status, 409);
+    assert.equal((await api().delete(`/api/offices/${c.body.data.id}`).set(auth('admin'))).status, 200);
+    const opts = await api().get('/api/employees/options').set(auth('admin'));
+    assert.equal(opts.body.data.offices.length, 2);
+  });
+  test('org chart lists everyone with today\'s presence', async () => {
+    const r = await api().get('/api/employees/org-chart').set(auth('employee'));
+    assert.equal(r.status, 200);
+    assert.ok(r.body.data.length >= 30);
+    assert.ok(r.body.data.every((e) => ['in', 'late', 'wfh', 'leave', 'absent', 'not_in'].includes(e.presence)));
+    assert.equal(r.body.data.filter((e) => !e.reporting_manager_id).length, 1);
+  });
+  test('audit chain verifies, and a hidden edit is detected', async () => {
+    const ok = await api().get('/api/attendsure/audit/verify').set(auth('admin'));
+    assert.equal(ok.status, 200);
+    assert.equal(ok.body.data.valid, true, JSON.stringify(ok.body.data));
+    assert.ok(ok.body.data.total > 1000);
+    const [[victim]] = await pool.query('SELECT id, note FROM attendance_audit ORDER BY chain_seq LIMIT 1 OFFSET 100');
+    await pool.query('UPDATE attendance_audit SET note = ? WHERE id = ?', ['quietly edited', victim.id]);
+    const bad = await api().get('/api/attendsure/audit/verify').set(auth('admin'));
+    assert.equal(bad.body.data.valid, false);
+    assert.equal(bad.body.data.brokenAt, victim.id);
+    await pool.query('UPDATE attendance_audit SET note = ? WHERE id = ?', [victim.note, victim.id]);
+    assert.equal((await api().get('/api/attendsure/audit/verify').set(auth('admin'))).body.data.valid, true);
+    assert.equal((await api().get('/api/attendsure/audit/verify').set(auth('employee'))).status, 403);
+  });
+  test('Rain Mode detects the rainy morning and excuses the group in one step', async () => {
+    const scan = await api().post('/api/attendsure/scan').set(auth('admin'));
+    assert.equal(scan.status, 200);
+    const l = await api().get('/api/attendsure/incidents').set(auth('admin'));
+    const inc = l.body.data.find((i) => i.status === 'Detected' && i.location_name === 'Bengaluru HQ');
+    assert.ok(inc, JSON.stringify(l.body.data.map((i) => [i.incident_date, i.location_name, i.late_count])));
+    assert.ok(inc.late_count >= 4);
+    assert.ok(inc.covered.some((c) => c.outlier), 'the far-later outlier is marked');
+    const ov = await api().get('/api/attendsure/overview').set(auth('admin'));
+    assert.ok(ov.body.data.incidents.detected >= 1);
+    assert.equal((await api().post(`/api/attendsure/incidents/${inc.id}/excuse`).set(auth('manager')).send({ reason: 'Metro disruption' })).status, 403);
+    assert.equal((await api().post(`/api/attendsure/incidents/${inc.id}/excuse`).set(auth('admin')).send({ reason: 'Other' })).status, 400);
+    const ex = await api().post(`/api/attendsure/incidents/${inc.id}/excuse`).set(auth('admin')).send({ reason: 'Heavy rain / waterlogging' });
+    assert.equal(ex.status, 200, JSON.stringify(ex.body));
+    assert.equal(ex.body.data.status, 'Excused');
+    const covered = inc.covered.filter((c) => !c.outlier);
+    const [rows] = await pool.query('SELECT status, excused_incident_id FROM attendance WHERE id IN (?)', [covered.map((c) => c.attendance_id)]);
+    assert.ok(rows.every((r) => r.excused_incident_id === inc.id && r.status !== 'Late'));
+    const [[open]] = await pool.query(`SELECT COUNT(*) AS n FROM attendance_exceptions WHERE type = 'Late Arrival' AND status = 'Open' AND attendance_id IN (?)`, [covered.map((c) => c.attendance_id)]);
+    assert.equal(open.n, 0);
+    assert.equal((await api().post(`/api/attendsure/incidents/${inc.id}/excuse`).set(auth('admin')).send({ reason: 'Metro disruption' })).status, 409);
+    // the excusals are themselves chained into the audit trail
+    assert.equal((await api().get('/api/attendsure/audit/verify').set(auth('admin'))).body.data.valid, true);
+  });
+  test('forecast predicts the next working days', async () => {
+    const r = await api().get('/api/reports/forecast?days=10').set(auth('admin'));
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(r.body.data.series.length, 10);
+    assert.ok(r.body.data.usual_rate > 50);
+    assert.ok(r.body.data.teams.length >= 5);
+    assert.equal((await api().get('/api/reports/forecast').set(auth('employee'))).status, 403);
   });
 });

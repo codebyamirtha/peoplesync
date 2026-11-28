@@ -16,7 +16,7 @@ export function errorHandler(err, req, res, next) {
     });
   }
   if (err instanceof ApiError) {
-    return res.status(err.status).json({ success: false, message: err.message, ...(err.details ? { details: err.details } : {}) });
+    return res.status(err.status).json({ success: false, message: err.message, ...(err.code ? { code: err.code } : {}), ...(err.details ? { details: err.details } : {}) });
   }
   const dbDown = ['ECONNREFUSED', 'ETIMEDOUT', 'ENOTFOUND', 'PROTOCOL_CONNECTION_LOST', 'ER_ACCESS_DENIED_ERROR', 'ER_BAD_DB_ERROR', 'HANDSHAKE_SSL_ERROR'];
   if (dbDown.includes(err.code)) {

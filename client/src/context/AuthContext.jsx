@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import { api, getToken, setToken, clearToken, isDemo, API_ORIGIN } from '../api/client.js';
+import { api, getToken, setToken, clearToken, isDemo } from '../api/client.js';
 import { startLive, stopLive } from '../live.js';
 
 const AuthContext = createContext(null);
@@ -43,7 +43,7 @@ export function AuthProvider({ children }) {
 
   // Live updates run while someone is signed in
   useEffect(() => {
-    if (user) startLive({ demo: isDemo, token: getToken(), apiOrigin: API_ORIGIN });
+    if (user) startLive({ demo: isDemo });
     else stopLive();
     return undefined;
   }, [user?.id]); // eslint-disable-line react-hooks/exhaustive-deps

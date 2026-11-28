@@ -13,6 +13,7 @@ import mysql from 'mysql2/promise';
 import bcrypt from 'bcryptjs';
 import { env } from '../src/config/env.js';
 import { deriveRecord, detectExceptions } from '../src/services/attendSure.js';
+import { auditHash, GENESIS_HASH } from '../src/shared/core.js';
 import { todayLocal, nowTimeLocal, addDays, isoWeekday, timeToMinutes, minutesToTime } from '../src/utils/dates.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -157,6 +158,14 @@ export async function setupDatabase() {
   await insert('INSERT INTO shifts (id, name, start_time, end_time, late_grace_minutes, early_exit_grace_minutes, half_day_minutes, is_default) VALUES ?', SHIFTS.map((s, i) => [i + 1, ...s]));
   const shiftRow = (name) => { const s = SHIFTS.find((x) => x[0] === name); return { id: SHIFTS.indexOf(s) + 1, name: s[0], start_time: s[1], end_time: s[2], late_grace_minutes: s[3], early_exit_grace_minutes: s[4], half_day_minutes: s[5] }; };
 
+  // Office locations: geofence for self check-in, and the unit Rain Mode watches
+  const OFFICES = [
+    [1, 'Bengaluru HQ', 'Prestige Tech Park, Outer Ring Road, Marathahalli', 12.9352, 77.6970, 200, 'allow_wfh'],
+    [2, 'Chennai Office', 'Tidel Park, Taramani', 12.9893, 80.2484, 150, 'allow_wfh'],
+  ];
+  await insert('INSERT INTO office_locations (id, name, address, latitude, longitude, radius_m, outside_policy) VALUES ?', OFFICES);
+  const officeFor = (dept) => (dept === 'CS' ? 2 : 1);
+
   console.log('→ Seeding employees and user accounts…');
   const idOf = {};
   PEOPLE.forEach((p, i) => { idOf[p[0]] = i + 1; });
@@ -164,10 +173,10 @@ export async function setupDatabase() {
     const [first, last, gender, dob, dept, title, mgr, joined, shift, , status, type] = p;
     return [i + 1, `PS-${String(i + 1).padStart(4, '0')}`, first, last, emailOf(first, last), `+91 9${between(100000000, 999999999)}`, gender, dob,
       deptId(dept), desigId[`${dept}:${title}`], null, shiftRow(shift).id, joined === 'RECENT' ? addDays(today, -40) : joined, type, status,
-      pick(['Bengaluru HQ', 'Bengaluru HQ', 'Bengaluru HQ', 'Chennai Office', 'Remote']), `${between(10, 400)}, ${pick(['HSR Layout', 'Koramangala', 'Indiranagar', 'Whitefield', 'Jayanagar', 'Electronic City'])}, Bengaluru`];
+      OFFICES[officeFor(dept) - 1][1], officeFor(dept), `${between(10, 400)}, ${pick(['HSR Layout', 'Koramangala', 'Indiranagar', 'Whitefield', 'Jayanagar', 'Electronic City'])}, Bengaluru`];
   });
   await insert(`INSERT INTO employees (id, employee_code, first_name, last_name, email, phone, gender, date_of_birth, department_id, designation_id,
-                reporting_manager_id, shift_id, joining_date, employment_type, status, work_location, address) VALUES ?`, empRows);
+                reporting_manager_id, shift_id, joining_date, employment_type, status, work_location, office_location_id, address) VALUES ?`, empRows);
   for (const p of PEOPLE) if (p[6]) await conn.query('UPDATE employees SET reporting_manager_id = ? WHERE id = ?', [idOf[p[6]], idOf[p[0]]]);
   for (const p of PEOPLE.slice(0, 7)) await conn.query('UPDATE departments SET head_employee_id = ? WHERE code = ?', [idOf[p[0]], p[4]]);
 
@@ -216,6 +225,14 @@ export async function setupDatabase() {
   console.log('→ Generating attendance history…');
   const attRows = []; const excRows = []; const auditRows = [];
   const keepUnmarkedToday = new Set([idOf.Priya, idOf.Abhishek, idOf.Gayathri]);
+  // A heavy-rain morning in Bengaluru, 4 working days ago: Rain Mode detects it as one delay incident
+  const rainDay = nextWork(addDays(today, -4), -1);
+  // A GPS fix somewhere inside the employee's office zone
+  const jitter = (officeId) => {
+    const [, , , lat, lng, radius] = OFFICES[officeId - 1];
+    const ang = rand() * Math.PI * 2; const dist = rand() * radius * 0.8;
+    return { lat: +(lat + (dist * Math.cos(ang)) / 111320).toFixed(6), lng: +(lng + (dist * Math.sin(ang)) / (111320 * Math.cos((lat * Math.PI) / 180))).toFixed(6), dist: Math.round(dist) };
+  };
   for (const [i, p] of PEOPLE.entries()) {
     const empId = i + 1;
     const shift = shiftRow(p[8]);
@@ -236,9 +253,16 @@ export async function setupDatabase() {
         if (nowMin > end + 10 && rand() < 0.7) co = minutesToTime(Math.min(nowMin - 2, end + between(-10, 45)));
       } else {
         const r = rand();
-        if (r < 0.03) { status = 'Absent'; remarks = pick(['Unplanned absence', 'No intimation', 'Informed — personal emergency']); } else {
-          status = r < 0.03 + (1 - reliability) * 0.5 ? 'Late' : r < 0.14 ? 'Work From Home' : 'Present';
-          const lateBy = status === 'Late' ? between(18, 80) : between(-25, 12);
+        const monday = isoWeekday(date) === 1; // Mondays see more absences (the forecast learns this)
+        const rain = date === rainDay && officeFor(p[4]) === 1 && shift.name === 'General';
+        const rainOutlier = rain && empId === idOf.Rohan;
+        if (!rainOutlier && r < (monday ? 0.1 : 0.025)) { status = 'Absent'; remarks = pick(['Unplanned absence', 'No intimation', 'Informed — personal emergency']); } else {
+          status = rainOutlier ? 'Present' : r < (monday ? 0.16 : 0.03) + (1 - reliability) * 0.5 ? 'Late' : r < 0.14 ? 'Work From Home' : 'Present';
+          let lateBy = status === 'Late' ? between(18, 80) : between(-25, 12);
+          if (rain && status !== 'Work From Home') {
+            if (rainOutlier) lateBy = 135; // one person far beyond the group stays flagged
+            else if (rand() < 0.68) lateBy = between(32, 64);
+          }
           ci = minutesToTime(start + lateBy);
           const roll = rand();
           if (roll < 0.012 && back < 30) co = null; // forgot to check out → Missing Check-out
@@ -251,8 +275,11 @@ export async function setupDatabase() {
       const rec = deriveRecord({ status, check_in: ci, check_out: co }, shift);
       const id = attRows.length + 1;
       const self = back < 45 && rec.check_in && rand() < 0.7;
-      attRows.push([id, empId, date, rec.status, rec.check_in, rec.check_out, rec.work_minutes, shift.id, 0, self ? 'Self' : 'HR', remarks, self ? userOf(empId) : 1, `${date} ${rec.check_in || '10:00:00'}`]);
-      const snap = { status: rec.status, check_in: rec.check_in, check_out: rec.check_out, work_minutes: rec.work_minutes, remarks, source: self ? 'Self' : 'HR' };
+      const geo = self && rec.status !== 'Work From Home' ? jitter(officeFor(p[4])) : null;
+      const geoStatus = rec.status === 'Work From Home' ? 'WFH' : geo ? 'Inside' : null;
+      attRows.push([id, empId, date, rec.status, rec.check_in, rec.check_out, rec.work_minutes, shift.id, 0, self ? 'Self' : 'HR', remarks, self ? userOf(empId) : 1, `${date} ${rec.check_in || '10:00:00'}`,
+        geo?.lat ?? null, geo?.lng ?? null, geo?.dist ?? null, geoStatus]);
+      const snap = { status: rec.status, check_in: rec.check_in, check_out: rec.check_out, work_minutes: rec.work_minutes, remarks, source: self ? 'Self' : 'HR', geo_status: geoStatus, distance_m: geo?.dist ?? null };
       auditRows.push([id, empId, date, status === 'Leave' ? 'LEAVE_SYNC' : self ? (rec.check_out ? 'CHECK_OUT' : 'CHECK_IN') : 'CREATE', null, JSON.stringify(snap), self ? userOf(empId) : 1, null, status === 'Leave' ? 'Synced from approved leave' : null, '10.0.0.12', `${date} ${rec.check_out || rec.check_in || '10:00:00'}`]);
       const ex = detectExceptions({ ...rec, attendance_date: date }, shift);
       for (const x of ex) {
@@ -264,8 +291,8 @@ export async function setupDatabase() {
       }
     }
   }
-  await insert(`INSERT INTO attendance (id, employee_id, attendance_date, status, check_in, check_out, work_minutes, shift_id, is_flagged, source, remarks, marked_by, created_at) VALUES ?`, attRows);
-  await insert(`INSERT INTO attendance_audit (attendance_id, employee_id, attendance_date, action, old_values, new_values, changed_by, correction_id, note, ip_address, created_at) VALUES ?`, auditRows);
+  await insert(`INSERT INTO attendance (id, employee_id, attendance_date, status, check_in, check_out, work_minutes, shift_id, is_flagged, source, remarks, marked_by, created_at,
+                check_in_lat, check_in_lng, check_in_distance_m, geo_status) VALUES ?`, attRows);
   await insert(`INSERT INTO attendance_exceptions (attendance_id, employee_id, exception_date, type, severity, details, occurrences, status, resolved_by, resolved_at, resolution_note, created_at) VALUES ?`, excRows);
 
   // A couple of duplicate check-in attempts for realism
@@ -319,12 +346,26 @@ export async function setupDatabase() {
     if (approve) {
       const rec = deriveRecord({ status: 'Present', check_in: reqIn, check_out: reqOut }, shift);
       await conn.query('UPDATE attendance SET status = ?, check_in = ?, check_out = ?, work_minutes = ?, remarks = ? WHERE id = ?', [rec.status, rec.check_in, rec.check_out, rec.work_minutes, `Corrected via request #${corrId}`, att[0]]);
-      await conn.query(`INSERT INTO attendance_audit (attendance_id, employee_id, attendance_date, action, old_values, new_values, changed_by, correction_id, note, ip_address, created_at)
-                        VALUES (?, ?, ?, 'CORRECTION_APPROVED', ?, ?, ?, ?, 'Verified with access-card logs', '10.0.0.21', ?)`,
-      [att[0], x[1], x[2], JSON.stringify({ status: att[3], check_in: att[4], check_out: att[5], work_minutes: att[6] }), JSON.stringify({ status: rec.status, check_in: rec.check_in, check_out: rec.check_out, work_minutes: rec.work_minutes }), reviewer, corrId, `${addDays(x[2], 2)} 11:30:00`]);
+      auditRows.push([att[0], x[1], x[2], 'CORRECTION_APPROVED', JSON.stringify({ status: att[3], check_in: att[4], check_out: att[5], work_minutes: att[6] }),
+        JSON.stringify({ status: rec.status, check_in: rec.check_in, check_out: rec.check_out, work_minutes: rec.work_minutes }), reviewer, corrId, 'Verified with access-card logs', '10.0.0.21', `${addDays(x[2], 2)} 11:30:00`]);
       await conn.query(`UPDATE attendance_exceptions SET resolution_note = ? WHERE attendance_id = ?`, [`Resolved by approved correction #${corrId}`, att[0]]);
     }
   }
+
+  // ---------- Tamper-evident audit: chain every entry with SHA-256, oldest first ----------
+  console.log('→ Sealing the audit trail (SHA-256 hash chain)…');
+  auditRows.sort((a, b) => (a[10] < b[10] ? -1 : a[10] > b[10] ? 1 : 0));
+  let prevHash = GENESIS_HASH;
+  const chained = auditRows.map((r, i) => {
+    const [attendance_id, employee_id, attendance_date, action, old_values, new_values, changed_by, correction_id, note, , created_at] = r;
+    const hash = auditHash(prevHash, { attendance_id, employee_id, attendance_date, action, old_values, new_values, changed_by, correction_id, note, created_at });
+    const row = [...r, i + 1, prevHash, hash];
+    prevHash = hash;
+    return row;
+  });
+  await insert(`INSERT INTO attendance_audit (attendance_id, employee_id, attendance_date, action, old_values, new_values, changed_by, correction_id, note, ip_address, created_at,
+                chain_seq, prev_hash, hash) VALUES ?`, chained);
+  await conn.query('INSERT INTO audit_chain_head (id, seq, hash) VALUES (1, ?, ?)', [chained.length, prevHash]);
 
   // ---------- Events & notifications ----------
   console.log('→ Seeding events and notifications…');

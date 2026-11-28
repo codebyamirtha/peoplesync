@@ -1,14 +1,17 @@
 /**
  * Live updates.
- *  - Real backend: Socket.IO connection (events are filtered by role on the server).
+ *  - Real backend: polls GET /api/live/events every few seconds (works on serverless
+ *    hosts like Vercel, where a WebSocket can't stay open). The server returns only
+ *    attendance changes the user may see, each exactly once.
  *  - Demo mode (Go Live): events are shared between browser tabs with BroadcastChannel,
  *    so an employee checking in one tab instantly updates the HR dashboard in another.
  */
 const listeners = new Set();
 const statusListeners = new Set();
 let status = { connected: false, mode: 'off' };
-let socket = null;
+let poller = null;
 let channel = null;
+const POLL_MS = 15000;
 
 const setStatus = (s) => { status = { ...status, ...s }; statusListeners.forEach((fn) => fn(status)); };
 export const getLiveStatus = () => status;
@@ -22,7 +25,7 @@ export function publishLocal(events, meta = {}) {
   try { channel?.postMessage({ events, dataChanged: Boolean(meta.dataChanged) }); } catch { /* tab closing */ }
 }
 
-export async function startLive({ demo, token, apiOrigin }) {
+export async function startLive({ demo }) {
   stopLive();
   if (demo) {
     if (typeof BroadcastChannel === 'undefined') { setStatus({ connected: true, mode: 'demo' }); return; }
@@ -37,21 +40,36 @@ export async function startLive({ demo, token, apiOrigin }) {
     setStatus({ connected: true, mode: 'demo' });
     return;
   }
-  try {
-    const { io } = await import('socket.io-client');
-    socket = io(apiOrigin || window.location.origin, { auth: { token }, transports: ['websocket', 'polling'], reconnectionDelay: 2000 });
-    socket.on('connect', () => setStatus({ connected: true, mode: 'socket' }));
-    socket.on('disconnect', () => setStatus({ connected: false, mode: 'socket' }));
-    socket.on('connect_error', () => setStatus({ connected: false, mode: 'socket' }));
-    socket.on('live', (evt) => dispatch([evt], { remote: true, dataChanged: true }));
-  } catch (e) {
-    console.warn('[live] could not start', e);
-    setStatus({ connected: false, mode: 'off' });
-  }
+  // Real backend: poll for changes
+  const { api } = await import('./api/client.js');
+  let cursor;
+  let stopped = false;
+  let failures = 0;
+  const tick = async () => {
+    if (stopped) return;
+    if (typeof document !== 'undefined' && document.hidden) { schedule(); return; } // pause in background tabs
+    try {
+      const r = await api.get('/live/events', { params: cursor === undefined ? {} : { after: cursor } });
+      const { cursor: next, events } = r.data.data;
+      if (cursor !== undefined && events.length) dispatch(events, { remote: true, dataChanged: true });
+      cursor = next;
+      failures = 0;
+      setStatus({ connected: true, mode: 'poll' });
+    } catch {
+      failures += 1;
+      if (failures >= 2) setStatus({ connected: false, mode: 'poll' });
+    }
+    schedule();
+  };
+  const schedule = () => { if (!stopped) poller.timer = setTimeout(tick, failures ? Math.min(POLL_MS * 2 ** failures, 120000) : POLL_MS); };
+  const onVisible = () => { if (!document.hidden && poller) { clearTimeout(poller.timer); tick(); } };
+  poller = { timer: null, stop: () => { stopped = true; clearTimeout(poller?.timer); document.removeEventListener('visibilitychange', onVisible); } };
+  document.addEventListener('visibilitychange', onVisible);
+  tick();
 }
 
 export function stopLive() {
-  if (socket) { socket.disconnect(); socket = null; }
+  if (poller) { poller.stop(); poller = null; }
   if (channel) { channel.close(); channel = null; }
   setStatus({ connected: false, mode: 'off' });
 }

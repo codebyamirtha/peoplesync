@@ -14,11 +14,15 @@ import attendanceRoutes from './routes/attendance.routes.js';
 import attendSureRoutes from './routes/attendsure.routes.js';
 import leaveRoutes from './routes/leaves.routes.js';
 import { dashboardRoutes, reportRoutes, searchRoutes } from './routes/dashboard.routes.js';
-import { departmentRoutes, designationRoutes, shiftRoutes, eventRoutes } from './routes/org.routes.js';
+import { departmentRoutes, designationRoutes, shiftRoutes, eventRoutes, officeRoutes } from './routes/org.routes.js';
 import { settingsRoutes, userRoutes, roleRoutes, notificationRoutes } from './routes/admin.routes.js';
+import { authenticate } from './middleware/auth.js';
+import { validate } from './middleware/validate.js';
+import { asyncHandler } from './utils/asyncHandler.js';
+import { liveEvents, liveSchema } from './controllers/live.controller.js';
 
 const app = express();
-app.set('trust proxy', 1); // behind Render's proxy — correct req.ip / protocol
+app.set('trust proxy', 1); // behind the host's proxy (Vercel / Render): correct req.ip / protocol
 
 app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
 app.use(cors({
@@ -57,11 +61,13 @@ app.use('/api/departments', departmentRoutes);
 app.use('/api/designations', designationRoutes);
 app.use('/api/shifts', shiftRoutes);
 app.use('/api/events', eventRoutes);
+app.use('/api/offices', officeRoutes);
 app.use('/api/settings', settingsRoutes);
 app.use('/api/users', userRoutes);
 app.use('/api/roles', roleRoutes);
 app.use('/api/notifications', notificationRoutes);
 app.use('/api/search', searchRoutes);
+app.get('/api/live/events', authenticate, validate(liveSchema, 'query'), asyncHandler(liveEvents));
 
 app.use(notFound);
 app.use(errorHandler);

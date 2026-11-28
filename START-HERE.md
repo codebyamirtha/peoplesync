@@ -40,4 +40,4 @@ Demo mode is for running and showing the app easily. The assignment's real setup
 > The 6 advanced features above run in demo mode (Go Live). The Node.js/MySQL backend covers all core modules (auth, employees, attendance, AttendSure, leave, reports, settings).
 
 - **On your laptop:** install Node.js 18+ and MySQL 8, put your MySQL password in `server/.env`, then in VS Code **Run and Debug** run *“⚙ Setup database (first time only)”* and *“▶ Start PeopleSync API”* (F5). In `live/config.js` set `demo: false` and `apiUrl: 'http://localhost:5000'`, then click Go Live.
-- **Online (public URL):** see the *Deployment* section of `README.md` (TiDB Cloud + Render + Vercel).
+- **Online (public URL):** see the *Deployment* section of `README.md` (TiDB Cloud + Vercel).

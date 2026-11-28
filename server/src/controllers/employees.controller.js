@@ -5,6 +5,7 @@ import { env } from '../config/env.js';
 import { ApiError } from '../utils/ApiError.js';
 import { visibleEmployeeIds, scopeClause } from '../middleware/auth.js';
 import { storeImage, removeImage } from '../config/cloudinary.js';
+import { todayLocal } from '../utils/dates.js';
 
 const optionalId = z.preprocess((v) => (v === '' || v === null || v === undefined ? null : Number(v)), z.number().int().positive().nullable());
 const dateStr = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use date format YYYY-MM-DD');
@@ -20,6 +21,7 @@ export const employeeSchema = z.object({
   designation_id: optionalId,
   reporting_manager_id: optionalId,
   shift_id: optionalId,
+  office_location_id: optionalId.optional().default(null),
   joining_date: dateStr,
   employment_type: z.enum(['Full-time', 'Part-time', 'Contract', 'Intern']).default('Full-time'),
   status: z.enum(['Active', 'Probation', 'On Notice', 'Inactive']).default('Active'),
@@ -51,6 +53,7 @@ const BASE_SELECT = `
          e.email, e.phone, e.gender, e.date_of_birth, e.department_id, d.name AS department_name,
          e.designation_id, dg.title AS designation_title, e.reporting_manager_id,
          CONCAT(m.first_name, ' ', m.last_name) AS manager_name, e.shift_id, s.name AS shift_name,
+         e.office_location_id, o.name AS office_name,
          e.joining_date, e.employment_type, e.status, e.work_location, e.address, e.profile_image_url,
          e.created_at, e.updated_at, r.name AS role, u.is_active AS account_active
     FROM employees e
@@ -58,6 +61,7 @@ LEFT JOIN departments d ON d.id = e.department_id
 LEFT JOIN designations dg ON dg.id = e.designation_id
 LEFT JOIN employees m ON m.id = e.reporting_manager_id
 LEFT JOIN shifts s ON s.id = e.shift_id
+LEFT JOIN office_locations o ON o.id = e.office_location_id
 LEFT JOIN users u ON u.employee_id = e.id
 LEFT JOIN roles r ON r.id = u.role_id`;
 
@@ -122,6 +126,11 @@ async function assertRefs(b, selfId = null) {
     if (!d) throw ApiError.badRequest('Selected designation does not exist');
     if (d.department_id && d.department_id !== b.department_id) throw ApiError.badRequest('Designation does not belong to the selected department');
   }
+  if (b.office_location_id) {
+    const o = await queryOne('SELECT name FROM office_locations WHERE id = ?', [b.office_location_id]);
+    if (!o) throw ApiError.badRequest('Selected office does not exist');
+    b.work_location = o.name; // the office is the work location
+  }
   if (b.reporting_manager_id) {
     if (selfId && b.reporting_manager_id === selfId) throw ApiError.badRequest('An employee cannot report to themselves');
     const m = await queryOne('SELECT id FROM employees WHERE id = ?', [b.reporting_manager_id]);
@@ -138,10 +147,10 @@ export async function createEmployee(req, res) {
     const code = await nextEmployeeCode(conn);
     const [r] = await conn.query(
       `INSERT INTO employees (employee_code, first_name, last_name, email, phone, gender, date_of_birth, department_id, designation_id,
-                              reporting_manager_id, shift_id, joining_date, employment_type, status, work_location, address, profile_image_url)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                              reporting_manager_id, shift_id, office_location_id, joining_date, employment_type, status, work_location, address, profile_image_url)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [code, b.first_name, b.last_name, b.email, clean(b.phone), clean(b.gender), clean(b.date_of_birth), b.department_id, b.designation_id,
-        b.reporting_manager_id, b.shift_id, b.joining_date, b.employment_type, b.status, clean(b.work_location), clean(b.address), clean(b.profile_image_url)],
+        b.reporting_manager_id, b.shift_id, b.office_location_id, b.joining_date, b.employment_type, b.status, clean(b.work_location), clean(b.address), clean(b.profile_image_url)],
     );
     const [[role]] = await conn.query('SELECT id FROM roles WHERE name = ?', [b.role]);
     const tempPassword = b.password || env.defaultEmployeePassword;
@@ -169,11 +178,11 @@ export async function updateEmployee(req, res) {
   await withTransaction(async (conn) => {
     await conn.query(
       `UPDATE employees SET first_name=?, last_name=?, email=?, phone=?, gender=?, date_of_birth=?, department_id=?, designation_id=?,
-              reporting_manager_id=?, shift_id=?, joining_date=?, employment_type=?, status=?, work_location=?, address=?,
+              reporting_manager_id=?, shift_id=?, office_location_id=?, joining_date=?, employment_type=?, status=?, work_location=?, address=?,
               profile_image_url = COALESCE(?, profile_image_url)
         WHERE id = ?`,
       [b.first_name, b.last_name, b.email, clean(b.phone), clean(b.gender), clean(b.date_of_birth), b.department_id, b.designation_id,
-        b.reporting_manager_id, b.shift_id, b.joining_date, b.employment_type, b.status, clean(b.work_location), clean(b.address),
+        b.reporting_manager_id, b.shift_id, b.office_location_id, b.joining_date, b.employment_type, b.status, clean(b.work_location), clean(b.address),
         clean(b.profile_image_url), id],
     );
     const [[role]] = await conn.query('SELECT id FROM roles WHERE name = ?', [b.role]);
@@ -211,14 +220,32 @@ export async function uploadPhoto(req, res) {
 /** Dropdown data for employee forms & filters. */
 export async function employeeOptions(req, res) {
   const scope = scopeClause(await visibleEmployeeIds(req.user));
-  const [departments, designations, managers, shifts, employees] = await Promise.all([
+  const [departments, designations, managers, shifts, offices, employees] = await Promise.all([
     query('SELECT id, name, code FROM departments ORDER BY name'),
     query('SELECT id, title, department_id FROM designations ORDER BY title'),
     query(`SELECT e.id, CONCAT(e.first_name, ' ', e.last_name) AS full_name, e.employee_code
              FROM employees e JOIN users u ON u.employee_id = e.id JOIN roles r ON r.id = u.role_id
             WHERE r.name IN ('admin', 'manager') AND e.status <> 'Inactive' ORDER BY e.first_name`),
     query('SELECT id, name, start_time, end_time, is_default FROM shifts ORDER BY is_default DESC, name'),
+    query('SELECT id, name FROM office_locations ORDER BY name'),
     query(`SELECT e.id, CONCAT(e.first_name, ' ', e.last_name) AS full_name, e.employee_code FROM employees e WHERE ${scope.sql} ORDER BY e.first_name`, scope.params),
   ]);
-  res.json({ success: true, data: { departments, designations, managers, shifts, employees } });
+  res.json({ success: true, data: { departments, designations, managers, shifts, offices, employees } });
+}
+
+/** Org chart: every active employee with today's presence. */
+export async function orgChart(req, res) {
+  const rows = await query(
+    `SELECT e.id, e.employee_code, CONCAT(e.first_name, ' ', e.last_name) AS full_name, dg.title AS designation_title, d.name AS department_name,
+            e.reporting_manager_id, e.profile_image_url, o.name AS office_name, a.status AS att_status, a.check_in
+       FROM employees e
+  LEFT JOIN departments d ON d.id = e.department_id
+  LEFT JOIN designations dg ON dg.id = e.designation_id
+  LEFT JOIN office_locations o ON o.id = e.office_location_id
+  LEFT JOIN attendance a ON a.employee_id = e.id AND a.attendance_date = ?
+      WHERE e.status <> 'Inactive'`,
+    [todayLocal()],
+  );
+  const presenceOf = (s) => (!s ? 'not_in' : { Leave: 'leave', Absent: 'absent', 'Work From Home': 'wfh', Late: 'late' }[s] || 'in');
+  res.json({ success: true, data: rows.map(({ att_status: st, ...r }) => ({ ...r, presence: presenceOf(st), check_in: r.check_in || null })) });
 }
