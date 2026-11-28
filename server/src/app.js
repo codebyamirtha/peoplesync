@@ -9,6 +9,7 @@ import { env, isProd } from './config/env.js';
 import { pool } from './config/db.js';
 import { photoStorage } from './config/cloudinary.js';
 import { notFound, errorHandler } from './middleware/errorHandler.js';
+import { ApiError } from './utils/ApiError.js';
 import authRoutes from './routes/auth.routes.js';
 import employeeRoutes from './routes/employees.routes.js';
 import attendanceRoutes from './routes/attendance.routes.js';
@@ -30,7 +31,8 @@ app.use(cors({
   origin(origin, cb) {
     // Allow same-origin tools (curl/Postman), configured URLs, and Vercel preview URLs of the same project
     if (!origin || env.clientUrls.includes(origin) || env.clientUrls.some((u) => u.includes('*') && new RegExp(`^${u.replace(/\./g, '\\.').replace('*', '.*')}$`).test(origin))) return cb(null, true);
-    cb(new Error(`Origin ${origin} not allowed by CORS`));
+    cb(ApiError.forbidden(`Origin ${origin} is not allowed to use this API`)); // a clean 403, not a 500
+
   },
   credentials: true,
   exposedHeaders: ['Content-Disposition'],
