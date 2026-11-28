@@ -110,7 +110,8 @@ const PEOPLE = [
 const DEMO_PASSWORDS = { 'ananya.rao': 'Admin@123', 'rahul.verma': 'Manager@123', 'priya.nair': 'Employee@123' };
 const emailOf = (f, l) => `${f}.${l}`.toLowerCase().replace(/[^a-z.]/g, '') + '@peoplesync.in';
 
-async function main() {
+/** Drop and recreate every table, then seed demo data. Destructive: only call on a database you mean to reset. */
+export async function setupDatabase() {
   console.log(`→ Connecting to ${env.db.host}:${env.db.port}/${env.db.database} (ssl=${env.db.ssl})`);
   if (env.db.password === 'CHANGE_ME') {
     throw new Error('Open server/.env and set DB_PASSWORD to your MySQL password, save, then run this again.');
@@ -361,4 +362,7 @@ async function main() {
   console.log(`  Others   : <first>.<last>@peoplesync.in / ${env.defaultEmployeePassword}\n`);
 }
 
-main().catch((e) => { console.error('✖ Setup failed:', e.message); process.exit(1); });
+// Run as a CLI (`npm run db:setup`), but not when imported by the API's first-run bootstrap
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  setupDatabase().catch((e) => { console.error('✖ Setup failed:', e.message); process.exit(1); });
+}
