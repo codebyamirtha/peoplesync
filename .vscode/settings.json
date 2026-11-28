@@ -1,0 +1,7 @@
+{
+  "liveServer.settings.root": "/live",
+  "liveServer.settings.port": 5500,
+  "liveServer.settings.host": "127.0.0.1",
+  "liveServer.settings.ignoreFiles": [".vscode/**", "server/**", "client/**", "database/**", "docs/**"],
+  "liveServer.settings.wait": 300
+}
